@@ -3,23 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Chrono Tram — Polyclinique</title>
+<title>Tram · Polyclinique → Neufchâtel</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main>
-  <header>
-    <div class="badge">Tram · Grand Reims Mobilités</div>
-    <h1>Polyclinique</h1>
-    <p class="sub">Prochains passages · <span id="clock">--:--:--</span></p>
-  </header>
+  <p class="stop">Polyclinique</p>
+  <h1 class="dest">vers Neufchâtel</h1>
 
-  <section id="board" class="board">
-    <div class="loading">Chargement des horaires…</div>
-  </section>
+  <div class="countdown" id="cd">--:--</div>
+  <div class="bar"><i id="barfill"></i></div>
+  <p class="nextline" id="nextline">chargement…</p>
+
+  <ul class="upcoming" id="upcoming"></ul>
 
   <footer>
-    <span id="status" class="status"></span>
+    <span id="status"></span>
     <span id="feedinfo"></span>
   </footer>
 </main>

@@ -1,19 +1,20 @@
-/* Chrono Tram — Polyclinique (Reims), version autonome GitHub Pages.
+/* Chrono Tram — Polyclinique → Neufchâtel (Reims), version autonome GitHub Pages.
    Charge l'instantané d'horaires (tram_polyclinique.json) et interroge
    directement le flux GTFS-RT temps réel depuis le navigateur. */
 "use strict";
 
 const RT_URL = "https://proxy.transport.data.gouv.fr/resource/fluo-citura-reims-gtfs-rt";
+const DIRECTION = "Neufchâtel";   // seul sens affiché
 const HORIZON_MIN = 90;
 const PASSED_TOLERANCE = 60;
-const HORIZON_DISPLAY = 4;
+const UPCOMING_COUNT = 4;
 const URGENT_SEC = 60;
-const RING_RADIUS = 46;
-const RING_CIRC = 2 * Math.PI * RING_RADIUS;
+const BAR_SPAN = 20 * 60;         // la barre progresse sur les 20 dernières minutes
 
 let sched = null;     // tram_polyclinique.json
 let rt = {};          // trip_id -> {stop_sequence: epoch estimé}
 let feedOk = null;    // dernier poll temps réel réussi
+let current = null;   // passages courants
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -42,21 +43,21 @@ function* pbFields(buf) {
     }
     const field = key >>> 3, wt = key & 7;
     if (wt === 0) {
-      let v = 0n; shift = 0n;
+      let v = 0n, s = 0n;
       for (;;) {
         const b = buf[i++];
-        v |= BigInt(b & 0x7f) << shift;
+        v |= BigInt(b & 0x7f) << s;
         if (!(b & 0x80)) break;
-        shift += 7n;
+        s += 7n;
       }
       yield [field, Number(v)];
     } else if (wt === 2) {
-      let ln = 0, shift = 0;
+      let ln = 0, sh = 0;
       for (;;) {
         const b = buf[i++];
-        ln |= (b & 0x7f) << shift;
+        ln |= (b & 0x7f) << sh;
         if (!(b & 0x80)) break;
-        shift += 7;
+        sh += 7;
       }
       yield [field, buf.subarray(i, i + ln)];
       i += ln;
@@ -101,11 +102,11 @@ async function pollRt() {
       if (tripId && Object.keys(times).length) trips[tripId] = times;
     }
     if (Object.keys(trips).length) { rt = trips; feedOk = Date.now() / 1000; }
-    setStatus();
   } catch (e) {
     console.error("temps réel :", e);
-    setStatus();
   }
+  setStatus();
+  render();
 }
 
 /* ---- services actifs aujourd'hui ---- */
@@ -155,100 +156,81 @@ function passagesFor(stopId, now, services) {
 }
 
 /* ---- rendu ---- */
-function delayTag(p) {
-  if (!p.realtime) return `<span class="tag sched">horaire théorique</span>`;
-  const d = p.delay_sec;
-  if (Math.abs(d) < 60) return `<span class="tag rt">temps réel · à l'heure</span>`;
-  return `<span class="tag ${d > 0 ? "late" : "rt"}">temps réel · ${d > 0 ? "+" : "−"}${Math.round(Math.abs(d) / 60)} min</span>`;
+function punct(p) {
+  if (!p.realtime) return `<span class="punct sched"></span>`;
+  return `<span class="punct ${p.delay_sec >= 60 ? "late" : "ok"}"></span>`;
 }
 
-function cardHTML(dir) {
-  const ps = dir.passages;
-  const head = `<div class="dir-head"><div class="dir-name"><span class="toward">vers</span>${esc(dir.label)}</div></div>`;
-  if (!ps.length) {
-    return `<section class="dir-card">${head}
-      <div class="none"><b>Aucun passage dans la prochaine heure.</b><br>Service terminé ou reprise prochaine.</div>
-    </section>`;
-  }
-  const next = ps[0];
-  const follow = ps.slice(1, 1 + HORIZON_DISPLAY).map((p) =>
-    `<li><span class="h">${fmtClock(p.estimated ?? p.scheduled)}</span><span>${esc(p.headsign)} ${delayTag(p)}</span></li>`
-  ).join("");
-  return `<section class="dir-card">
-    ${head}
-    <div class="next">
-      <div class="ring" id="ring-${dir.stop_id}">
-        <svg width="110" height="110">
-          <circle class="track" cx="55" cy="55" r="${RING_RADIUS}" fill="none" stroke-width="7"></circle>
-          <circle class="bar" cx="55" cy="55" r="${RING_RADIUS}" fill="none" stroke-width="7"
-                  stroke-dasharray="${RING_CIRC}" stroke-dashoffset="0"></circle>
-        </svg>
-        <div class="time"><span id="cd-${dir.stop_id}">--:--</span><small>MIN:S</small></div>
-      </div>
-      <div class="next-meta">
-        <div class="next-dest">${esc(next.headsign)} ${delayTag(next)}</div>
-        <div class="next-at">départ prévu à ${fmtClock(next.estimated ?? next.scheduled)}</div>
-      </div>
-    </div>
-    <ul class="follow">${follow}</ul>
-  </section>`;
-}
-
-let lastData = null;
 function render() {
-  if (!sched) return;
-  const now = Date.now() / 1000;
-  const services = servicesFor(new Date());
-  lastData = Object.entries(sched.quays)
-    .map(([stopId, q]) => ({ stop_id: stopId, label: q.label, passages: passagesFor(stopId, now, services) }));
-  $("#board").innerHTML = lastData.map(cardHTML).join("");
-  $("#feedinfo").textContent = sched.validity
-    ? `horaires valables du ${sched.validity.start.slice(6, 8)}/${sched.validity.start.slice(4, 6)}/${sched.validity.start.slice(0, 4)} au ${sched.validity.end.slice(6, 8)}/${sched.validity.end.slice(4, 6)}/${sched.validity.end.slice(0, 4)}`
-    : "";
-  tick();
+  if (!sched || !current) return;
+  const ps = current.passages;
+  const cd = $("#cd");
+  const bar = $("#barfill");
+  const line = $("#nextline");
+  const list = $("#upcoming");
+
+  if (!ps.length) {
+    cd.textContent = "—";
+    cd.classList.remove("urgent");
+    bar.style.width = "0";
+    line.innerHTML = "aucun tram dans la prochaine heure";
+    list.innerHTML = "";
+    return;
+  }
+
+  const next = ps[0];
+  const target = next.estimated ?? next.scheduled;
+  const remain = target - Date.now() / 1000;
+
+  cd.textContent = fmtCountdown(remain);
+  cd.classList.toggle("urgent", remain <= URGENT_SEC);
+  bar.style.width = `${Math.min(100, Math.max(0, (1 - remain / BAR_SPAN)) * 100)}%`;
+
+  const when = fmtClock(target);
+  let state;
+  if (!next.realtime) state = "horaire théorique";
+  else if (Math.abs(next.delay_sec) < 60) state = "à l'heure";
+  else state = `${next.delay_sec > 0 ? "+" : "−"}${Math.round(Math.abs(next.delay_sec) / 60)} min`;
+  line.innerHTML = `${punct(next)}départ <b>${when}</b> · ${state}`;
+
+  list.innerHTML = ps.slice(1, 1 + UPCOMING_COUNT).map((p) =>
+    `<li><span class="h">${fmtClock(p.estimated ?? p.scheduled)}</span><span class="d">${punct(p)}${esc(p.headsign)}</span></li>`
+  ).join("");
 }
 
 function setStatus() {
   const el = $("#status");
-  if (feedOk) {
-    el.className = "status ok";
-    el.innerHTML = `<span class="dot"></span>temps réel · maj ${new Date(feedOk * 1000).toLocaleTimeString("fr-FR")}`;
-  } else {
-    el.className = "status err";
-    el.innerHTML = `<span class="dot"></span>temps réel indisponible — horaires théoriques`;
-  }
+  if (feedOk) el.textContent = `temps réel · ${new Date(feedOk * 1000).toLocaleTimeString("fr-FR")}`;
+  else el.textContent = "temps réel indisponible · horaires théoriques";
+  $("#feedinfo").textContent = sched && sched.validity
+    ? `horaires ${sched.validity.start.slice(6, 8)}/${sched.validity.start.slice(4, 6)} → ${sched.validity.end.slice(6, 8)}/${sched.validity.end.slice(4, 6)}`
+    : "";
 }
 
-function tick() {
-  $("#clock").textContent = new Date().toLocaleTimeString("fr-FR");
-  if (!lastData) return;
+function compute() {
+  if (!sched) return;
   const now = Date.now() / 1000;
-  for (const dir of lastData) {
-    if (!dir.passages.length) continue;
-    const target = dir.passages[0].estimated ?? dir.passages[0].scheduled;
-    const remain = target - now;
-    const cd = $(`#cd-${dir.stop_id}`);
-    const ring = $(`#ring-${dir.stop_id}`);
-    if (!cd || !ring) continue;
-    cd.textContent = fmtCountdown(remain);
-    ring.classList.toggle("urgent", remain <= URGENT_SEC);
-    const frac = Math.min(1, Math.max(0, 1 - remain / (20 * 60)));
-    ring.querySelector(".bar").style.strokeDashoffset = String(RING_CIRC * (1 - frac));
-  }
+  const services = servicesFor(new Date());
+  const entry = Object.entries(sched.quays).find(([, q]) => q.label === DIRECTION)
+    || Object.entries(sched.quays)[0];
+  current = entry
+    ? { stop_id: entry[0], label: entry[1].label, passages: passagesFor(entry[0], now, services) }
+    : { passages: [] };
+  render();
 }
 
 async function init() {
   try {
     sched = await (await fetch("tram_polyclinique.json", { cache: "no-store" })).json();
   } catch (e) {
-    $("#board").innerHTML = `<div class="none"><b>Instantané d'horaires introuvable.</b></div>`;
+    $("#nextline").textContent = "instantané d'horaires introuvable";
     return;
   }
-  render();
+  compute();
   pollRt();
   setInterval(pollRt, 15000);
-  setInterval(render, 30000);
-  setInterval(tick, 250);
+  setInterval(compute, 20000);
+  setInterval(render, 250);
 }
 
 init();
